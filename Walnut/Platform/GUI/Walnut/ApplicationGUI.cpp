@@ -645,6 +645,11 @@ namespace Walnut {
 
 		m_LayerStack.clear();
 
+		// 必须在 Vulkan 清理前释放菜单回调中持有的 Layer 引用，
+		// 否则 Layer 的 Image 等 Vulkan 资源会延迟到 ~Application() 才析构，
+		// 导致 vkDestroyDevice 时报资源泄漏
+		m_MenubarCallback = nullptr;
+
 		// Release resources
 		// NOTE(Yan): to avoid doing this manually, we shouldn't
 		//            store resources in this Application class

@@ -9,9 +9,13 @@
 #include "LogCustomFormatters.h"
 
 #include "spdlog/spdlog.h"
+#include "spdlog/sinks/base_sink.h"
+#include "spdlog/sinks/base_sink-inl.h"  // required: template body for ImGuiLogSink
 #include "spdlog/fmt/ostr.h"
 
 #include <map>
+#include <mutex>
+#include <vector>
 
 #define WL_ASSERT_MESSAGE_BOX (!WL_DIST && WL_PLATFORM_WINDOWS)
 
@@ -22,6 +26,14 @@
 #endif
 
 namespace Walnut {
+
+	struct LogEntry
+	{
+		std::chrono::system_clock::time_point time;
+		spdlog::level::level_enum level;
+		std::string logger_name;
+		std::string message;
+	};
 
 	class Log
 	{
@@ -59,6 +71,25 @@ namespace Walnut {
 		static void PrintAssertMessage(Log::Type type, std::string_view prefix, Args&&... args);
 
 	public:
+		// ---- UI log panel integration ----
+		static void AddLogEntry(LogEntry entry)
+		{
+			std::lock_guard<std::mutex> lock(s_LogMutex);
+			s_LogEntries.push_back(std::move(entry));
+			while (s_LogEntries.size() > MaxLogEntries)
+				s_LogEntries.erase(s_LogEntries.begin());
+		}
+
+		static const std::vector<LogEntry>& GetLogEntries() { return s_LogEntries; }
+		static std::mutex& GetLogMutex() { return s_LogMutex; }
+		static void ClearLogEntries()
+		{
+			std::lock_guard<std::mutex> lock(s_LogMutex);
+			s_LogEntries.clear();
+		}
+		static constexpr size_t MaxLogEntries = 2000;
+
+	public:
 		// Enum utils
 		static const char* LevelToString(Level level)
 		{
@@ -88,7 +119,35 @@ namespace Walnut {
 		static std::shared_ptr<spdlog::logger> s_ClientLogger;
 
 		inline static std::map<std::string, TagDetails> s_EnabledTags;
+
+		// UI log panel storage
+		inline static std::vector<LogEntry> s_LogEntries;
+		inline static std::mutex s_LogMutex;
 	};
+
+	// --- Custom sink that routes formatted messages to the UI log panel ---
+	template<typename Mutex>
+	class ImGuiLogSink : public spdlog::sinks::base_sink<Mutex>
+	{
+	protected:
+		void sink_it_(const spdlog::details::log_msg& msg) override
+		{
+			spdlog::memory_buf_t formatted;
+			this->formatter_->format(msg, formatted);
+			std::string message = fmt::to_string(formatted);
+
+			Log::AddLogEntry({
+				msg.time,
+				msg.level,
+				std::string(msg.logger_name.data(), msg.logger_name.size()),
+				std::move(message)
+			});
+		}
+
+		void flush_() override {}
+	};
+
+	using ImGuiLogSinkMt = ImGuiLogSink<std::mutex>;
 
 }
 

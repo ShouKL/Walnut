@@ -43,11 +43,18 @@ namespace Walnut {
 		appSinks[1]->set_pattern("%^[%T] %n: %v%$");
 #endif
 
+		// --- UI log panel sink (ImGuiLogSink) added per the Hazel article pattern ---
+		auto imguiSink = std::make_shared<ImGuiLogSinkMt>();
+		imguiSink->set_pattern("[%T] %n: %v");  // plain text, no ANSI — colour via ImGui
+		appSinks.push_back(imguiSink);
+
 		s_CoreLogger = std::make_shared<spdlog::logger>("WALNUT", hazelSinks.begin(), hazelSinks.end());
 		s_CoreLogger->set_level(spdlog::level::trace);
+		s_CoreLogger->flush_on(spdlog::level::trace);
 
 		s_ClientLogger = std::make_shared<spdlog::logger>("APP", appSinks.begin(), appSinks.end());
 		s_ClientLogger->set_level(spdlog::level::trace);
+		s_ClientLogger->flush_on(spdlog::level::trace);
 	}
 
 	void Log::Shutdown()
