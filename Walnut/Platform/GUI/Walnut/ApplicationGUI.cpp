@@ -607,9 +607,19 @@ namespace Walnut {
 		// Load images
 		{
 			uint32_t w, h;
-			void* data = Image::Decode(g_WalnutIcon, sizeof(g_WalnutIcon), w, h);
+			void* data = nullptr;
+			if (!m_Specification.IconPath.empty())
+			{
+				std::string pathStr = m_Specification.IconPath.string();
+				int channels;
+				data = stbi_load(pathStr.c_str(), (int*)&w, (int*)&h, &channels, 4);
+				if (!data)
+					WL_WARN_TAG("APP", "Failed to load header icon: {0}", pathStr);
+			}
+			if (!data)
+				data = Image::Decode(g_WalnutIcon, sizeof(g_WalnutIcon), w, h);
 			m_AppHeaderIcon = std::make_shared<Walnut::Image>(w, h, ImageFormat::RGBA, data);
-			free(data);
+			if (data) free(data);
 		}
 		{
 			uint32_t w, h;
