@@ -640,8 +640,6 @@ namespace Walnut {
 
 			glfwSetWindowAttrib(m_WindowHandle, GLFW_RESIZABLE, m_Specification.WindowResizeable ? GLFW_TRUE : GLFW_FALSE);
 		}
-		
-		glfwShowWindow(m_WindowHandle);
 
 		Splash_Update();
 
@@ -1051,6 +1049,8 @@ namespace Walnut {
 		m_Running = true;
 
 		Splash_Destroy();
+
+		glfwShowWindow(m_WindowHandle);
 
 		ImGui_ImplVulkanH_Window* wd = &g_MainWindowData;
 		ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
