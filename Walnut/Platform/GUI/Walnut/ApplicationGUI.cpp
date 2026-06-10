@@ -26,6 +26,172 @@
 
 #include <iostream>
 
+// ====== 内联 Win32 启动画面（无需额外文件） ======
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace {
+
+constexpr COLORREF kBg      = RGB(49, 49, 59);
+constexpr COLORREF kText    = RGB(255, 255, 255);
+constexpr COLORREF kTextDim = RGB(180, 180, 185);
+constexpr int kWinW = 560, kWinH = 340, kIconSz = 96;
+
+class SplashWindow {
+public:
+    SplashWindow(const char* iconPath, const wchar_t* title);
+    ~SplashWindow();
+    void Show();
+    void Update();
+private:
+    static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+    void OnPaint(), OnTimer();
+
+    HWND  m_Hwnd = NULL;
+    HFONT m_TitleFont = NULL, m_TextFont = NULL;
+    HBITMAP m_Icon = NULL;
+    int  m_IconW = 0, m_IconH = 0, m_DotCount = 0;
+    std::wstring m_Title;
+};
+
+SplashWindow::SplashWindow(const char* iconPath, const wchar_t* title) : m_Title(title) {
+    int ch;
+    auto* px = stbi_load(iconPath, &m_IconW, &m_IconH, &ch, 4);
+    if (px) {
+        // stbi_load 返回 RGBA；用 BI_BITFIELDS + 显式掩码消除 Windows DIB 通道歧义
+        BITMAPV5HEADER bmh = {};
+        bmh.bV5Size        = sizeof(BITMAPV5HEADER);
+        bmh.bV5Width       = m_IconW;
+        bmh.bV5Height      = -m_IconH;  // 负值 = 自上而下
+        bmh.bV5Planes      = 1;
+        bmh.bV5BitCount    = 32;
+        bmh.bV5Compression = BI_BITFIELDS;
+        bmh.bV5RedMask     = 0x000000FF;  // R 在第 0 字节
+        bmh.bV5GreenMask   = 0x0000FF00;  // G 在第 1 字节
+        bmh.bV5BlueMask    = 0x00FF0000;  // B 在第 2 字节
+        bmh.bV5AlphaMask   = 0xFF000000;  // A 在第 3 字节
+        void* pBits;
+        HDC dc = GetDC(NULL);
+        m_Icon = CreateDIBSection(dc, (BITMAPINFO*)&bmh, DIB_RGB_COLORS, &pBits, NULL, 0);
+        if (m_Icon) memcpy(pBits, px, m_IconW * m_IconH * 4);
+        ReleaseDC(NULL, dc);
+        stbi_image_free(px);
+    }
+    HDC dc = GetDC(NULL);
+    int dpiY = GetDeviceCaps(dc, LOGPIXELSY);
+    ReleaseDC(NULL, dc);
+    m_TitleFont = CreateFontW(-MulDiv(28, dpiY, 72), 0, 0, 0, FW_BOLD,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    m_TextFont  = CreateFontW(-MulDiv(14, dpiY, 72), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+
+    WNDCLASSEXW wc = { sizeof(WNDCLASSEXW), CS_HREDRAW | CS_VREDRAW, WndProc, 0, 0,
+        GetModuleHandle(NULL), NULL, NULL, CreateSolidBrush(kBg), NULL,
+        L"RobotUISplashClass", NULL };
+    RegisterClassExW(&wc);
+
+    m_Hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"RobotUISplashClass", L"", WS_POPUP,
+        (GetSystemMetrics(SM_CXSCREEN) - kWinW) / 2,
+        (GetSystemMetrics(SM_CYSCREEN) - kWinH) / 2,
+        kWinW, kWinH, NULL, NULL, GetModuleHandle(NULL), this);
+}
+
+SplashWindow::~SplashWindow() {
+    if (m_Hwnd) { KillTimer(m_Hwnd, 1); DestroyWindow(m_Hwnd); }
+    if (m_Icon)      DeleteObject(m_Icon);
+    if (m_TitleFont) DeleteObject(m_TitleFont);
+    if (m_TextFont)  DeleteObject(m_TextFont);
+    UnregisterClassW(L"RobotUISplashClass", GetModuleHandle(NULL));
+}
+
+void SplashWindow::Show() {
+    if (m_Hwnd) { ShowWindow(m_Hwnd, SW_SHOW); UpdateWindow(m_Hwnd); SetTimer(m_Hwnd, 1, 200, NULL); }
+}
+
+void SplashWindow::Update() {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        TranslateMessage(&msg), DispatchMessageW(&msg);
+}
+
+LRESULT CALLBACK SplashWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = (SplashWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+            (LONG_PTR)((CREATESTRUCT*)lp)->lpCreateParams); return 0;
+    case WM_PAINT: if (self) self->OnPaint(); return 0;
+    case WM_TIMER: if (self) self->OnTimer(); return 0;
+    case WM_ERASEBKGND: return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void SplashWindow::OnTimer() { m_DotCount = (m_DotCount + 1) % 4; InvalidateRect(m_Hwnd, NULL, FALSE); }
+
+void SplashWindow::OnPaint() {
+    PAINTSTRUCT ps; HDC hdc = BeginPaint(m_Hwnd, &ps);
+    RECT rc; GetClientRect(m_Hwnd, &rc); int w = rc.right, h = rc.bottom;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    HBRUSH bg = CreateSolidBrush(kBg); FillRect(mem, &rc, bg); DeleteObject(bg);
+
+    if (m_Icon) {
+        int ix = (w - kIconSz) / 2, iy = (int)(h * 0.22f);
+        HDC ic = CreateCompatibleDC(mem);
+        HBITMAP oldIc = (HBITMAP)SelectObject(ic, m_Icon);
+        StretchBlt(mem, ix, iy, kIconSz, kIconSz, ic, 0, 0, m_IconW, m_IconH, SRCCOPY);
+        SelectObject(ic, oldIc); DeleteDC(ic);
+    }
+
+    SetBkMode(mem, TRANSPARENT);
+    HFONT oldFont = (HFONT)SelectObject(mem, m_TitleFont);
+    SetTextColor(mem, kText);
+    SIZE ts; GetTextExtentPoint32W(mem, m_Title.c_str(), (int)m_Title.size(), &ts);
+    TextOutW(mem, (w - ts.cx) / 2, (int)(h * 0.55f), m_Title.c_str(), (int)m_Title.size());
+    SelectObject(mem, oldFont);
+
+    SelectObject(mem, m_TextFont); SetTextColor(mem, kTextDim);
+    const wchar_t lt[] = L"Loading";
+    GetTextExtentPoint32W(mem, lt, 7, &ts);
+    int lx = (w - ts.cx - 20) / 2, ly = (int)(h * 0.55f) + ts.cy + GetDeviceCaps(mem, LOGPIXELSY) / 5;
+    TextOutW(mem, lx, ly, lt, 7);
+    SetTextColor(mem, kText);
+    wchar_t dots[] = L"..."; TextOutW(mem, lx + ts.cx, ly, dots, m_DotCount);
+
+    SelectObject(mem, oldFont);
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp); DeleteObject(bmp); DeleteDC(mem);
+    EndPaint(m_Hwnd, &ps);
+}
+
+static SplashWindow* g_Splash = nullptr;
+
+void Splash_Destroy() { delete g_Splash; g_Splash = nullptr; }
+
+void Splash_Create(const char* iconPath, const char* title) {
+    Splash_Destroy();
+    int len = MultiByteToWideChar(CP_UTF8, 0, title, -1, NULL, 0);
+    std::wstring wtitle(len - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, title, -1, &wtitle[0], len);
+    g_Splash = new SplashWindow(iconPath, wtitle.c_str());
+    g_Splash->Show();
+}
+
+void Splash_Update() { if (g_Splash) g_Splash->Update(); }
+
+} // anonymous namespace
+
+// ================================================================
+
 // Emedded font
 #include "ImGui/Roboto-Regular.embed"
 #include "ImGui/Roboto-Bold.embed"
@@ -433,6 +599,10 @@ namespace Walnut {
 		// Intialize logging
 		Log::Init();
 
+		// 独立 Win32 启动窗口
+		if (!m_Specification.IconPath.empty())
+			Splash_Create(m_Specification.IconPath.string().c_str(), m_Specification.Name.c_str());
+
 		// Setup GLFW window
 		glfwSetErrorCallback(glfw_error_callback);
 		if (!glfwInit())
@@ -473,6 +643,8 @@ namespace Walnut {
 		
 		glfwShowWindow(m_WindowHandle);
 
+		Splash_Update();
+
 		// Setup Vulkan
 		if (!glfwVulkanSupported())
 		{
@@ -501,6 +673,8 @@ namespace Walnut {
 		uint32_t extensions_count = 0;
 		const char** extensions = glfwGetRequiredInstanceExtensions(&extensions_count);
 		SetupVulkan(extensions, extensions_count);
+
+		Splash_Update();
 
 		// Create Window Surface
 		VkSurfaceKHR surface;
@@ -564,6 +738,8 @@ namespace Walnut {
 		init_info.Allocator = g_Allocator;
 		init_info.CheckVkResultFn = check_vk_result;
 		ImGui_ImplVulkan_Init(&init_info, wd->RenderPass);
+
+		Splash_Update();
 
 		// Load default font
 		ImFontConfig fontConfig;
@@ -874,6 +1050,8 @@ namespace Walnut {
 	{
 		m_Running = true;
 
+		Splash_Destroy();
+
 		ImGui_ImplVulkanH_Window* wd = &g_MainWindowData;
 		ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
 		ImGuiIO& io = ImGui::GetIO();
@@ -1038,6 +1216,7 @@ namespace Walnut {
 
 	void Application::Close()
 	{
+		Splash_Destroy();
 		m_Running = false;
 	}
 
