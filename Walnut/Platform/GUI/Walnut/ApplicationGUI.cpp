@@ -32,6 +32,7 @@ void ImGui_ImplVulkan_DestroyDeviceObjects();
 #include "stb_image.h"
 
 #include <iostream>
+#include <cstring>
 
 // ====== 内联 Win32 启动画面（无需额外文件） ======
 #ifndef WIN32_LEAN_AND_MEAN
@@ -541,7 +542,151 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_report(VkDebugReportFlagsEXT flags, 
 }
 #endif // IMGUI_VULKAN_DEBUG_REPORT
 
-static void SetupVulkan(const char** extensions, uint32_t extensions_count)
+static int VulkanDevicePriority(VkPhysicalDevice device)
+{
+	VkPhysicalDeviceProperties properties{};
+	vkGetPhysicalDeviceProperties(device, &properties);
+	switch (properties.deviceType)
+	{
+	case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return 4;
+	case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+	case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return 2;
+	case VK_PHYSICAL_DEVICE_TYPE_OTHER:          return 1;
+	default:                                     return 0;
+	}
+}
+
+static bool VulkanDeviceHasExtension(VkPhysicalDevice device, const char* wanted)
+{
+	uint32_t count = 0;
+	if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr) != VK_SUCCESS ||
+		count == 0)
+		return false;
+	std::vector<VkExtensionProperties> extensions(count);
+	vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data());
+	for (const VkExtensionProperties& extension : extensions)
+		if (std::strcmp(extension.extensionName, wanted) == 0)
+			return true;
+	return false;
+}
+
+static bool VulkanDeviceSupportsPresent(VkPhysicalDevice device, VkSurfaceKHR surface,
+	uint32_t& outQueueFamily)
+{
+	uint32_t count = 0;
+	vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
+	if (count == 0)
+		return false;
+	std::vector<VkQueueFamilyProperties> queues(count);
+	vkGetPhysicalDeviceQueueFamilyProperties(device, &count, queues.data());
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		if ((queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0)
+			continue;
+		VkBool32 present = VK_FALSE;
+		if (vkGetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &present) == VK_SUCCESS &&
+			present == VK_TRUE)
+		{
+			outQueueFamily = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+static VkResult CreateVulkanContextDevice(VkPhysicalDevice device, uint32_t queueFamily)
+{
+	const char* deviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	const float queuePriority[] = { 1.0f };
+	VkDeviceQueueCreateInfo queueInfo{};
+	queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	queueInfo.queueFamilyIndex = queueFamily;
+	queueInfo.queueCount = 1;
+	queueInfo.pQueuePriorities = queuePriority;
+	VkDeviceCreateInfo createInfo{};
+	createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	createInfo.queueCreateInfoCount = 1;
+	createInfo.pQueueCreateInfos = &queueInfo;
+	createInfo.enabledExtensionCount = 1;
+	createInfo.ppEnabledExtensionNames = deviceExtensions;
+
+	VkDevice deviceHandle = VK_NULL_HANDLE;
+	VkResult result = vkCreateDevice(device, &createInfo, g_Allocator, &deviceHandle);
+	if (result != VK_SUCCESS)
+		return result;
+
+	g_PhysicalDevice = device;
+	g_QueueFamily = queueFamily;
+	g_Device = deviceHandle;
+	vkGetDeviceQueue(g_Device, g_QueueFamily, 0, &g_Queue);
+	return VK_SUCCESS;
+}
+
+static bool SelectVulkanDevice(VkSurfaceKHR surface)
+{
+	uint32_t gpuCount = 0;
+	VkResult err = vkEnumeratePhysicalDevices(g_Instance, &gpuCount, nullptr);
+	if (err != VK_SUCCESS || gpuCount == 0)
+	{
+		WL_ERROR_TAG("VULKAN", "vkEnumeratePhysicalDevices found no physical devices (result={})", (int)err);
+		return false;
+	}
+	std::vector<VkPhysicalDevice> devices(gpuCount);
+	err = vkEnumeratePhysicalDevices(g_Instance, &gpuCount, devices.data());
+	if (err != VK_SUCCESS || gpuCount == 0)
+		return false;
+
+	// Try every candidate, best class first. A device is usable only when it
+	// has a graphics queue that can present to this window, the swapchain
+	// extension, surface formats/present modes, and can actually be created.
+	// A discrete GPU that fails a check must not mask a working integrated GPU.
+	for (int priority = 4; priority >= 0; --priority)
+	{
+		for (VkPhysicalDevice device : devices)
+		{
+			if (VulkanDevicePriority(device) != priority)
+				continue;
+			VkPhysicalDeviceProperties properties{};
+			vkGetPhysicalDeviceProperties(device, &properties);
+			const char* name = properties.deviceName;
+
+			if (!VulkanDeviceHasExtension(device, VK_KHR_SWAPCHAIN_EXTENSION_NAME))
+			{
+				WL_WARN_TAG("VULKAN", "Skipping GPU '{}': VK_KHR_swapchain is missing", name);
+				continue;
+			}
+			uint32_t queueFamily = (uint32_t)-1;
+			if (!VulkanDeviceSupportsPresent(device, surface, queueFamily))
+			{
+				WL_WARN_TAG("VULKAN", "Skipping GPU '{}': no graphics queue can present to this window", name);
+				continue;
+			}
+			uint32_t formatCount = 0;
+			uint32_t presentModeCount = 0;
+			vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, &formatCount, nullptr);
+			vkGetPhysicalDeviceSurfacePresentModesKHR(device, surface, &presentModeCount, nullptr);
+			if (formatCount == 0 || presentModeCount == 0)
+			{
+				WL_WARN_TAG("VULKAN", "Skipping GPU '{}': no usable surface format or present mode", name);
+				continue;
+			}
+			VkResult result = CreateVulkanContextDevice(device, queueFamily);
+			if (result != VK_SUCCESS)
+			{
+				WL_WARN_TAG("VULKAN", "Skipping GPU '{}': vkCreateDevice failed (result={})", name, (int)result);
+				continue;
+			}
+			WL_INFO_TAG("VULKAN", "Selected GPU '{}' ({}), queue family {}, surface formats {}, present modes {}",
+				name, (int)properties.deviceType, queueFamily, formatCount, presentModeCount);
+			return true;
+		}
+	}
+	WL_ERROR_TAG("VULKAN", "No usable Vulkan device: graphics+present queue, swapchain extension and vkCreateDevice are all required");
+	return false;
+}
+
+static void SetupVulkan(const char** extensions, uint32_t extensions_count,
+	GLFWwindow* window, VkSurfaceKHR* outSurface)
 {
 	VkResult err;
 
@@ -589,73 +734,23 @@ static void SetupVulkan(const char** extensions, uint32_t extensions_count)
 #endif
 	}
 
-	// Select GPU
+	// Create the presentation surface first. Device selection below validates
+	// surface support for each candidate before committing to one.
+	VkSurfaceKHR surface = VK_NULL_HANDLE;
+	err = glfwCreateWindowSurface(g_Instance, window, g_Allocator, &surface);
+	check_vk_result(err);
+	*outSurface = surface;
+
+	if (!SelectVulkanDevice(surface))
 	{
-		uint32_t gpu_count;
-		err = vkEnumeratePhysicalDevices(g_Instance, &gpu_count, NULL);
-		check_vk_result(err);
-		IM_ASSERT(gpu_count > 0);
-
-		VkPhysicalDevice* gpus = (VkPhysicalDevice*)malloc(sizeof(VkPhysicalDevice) * gpu_count);
-		err = vkEnumeratePhysicalDevices(g_Instance, &gpu_count, gpus);
-		check_vk_result(err);
-
-		// If a number >1 of GPUs got reported, find discrete GPU if present, or use first one available. This covers
-		// most common cases (multi-gpu/integrated+dedicated graphics). Handling more complicated setups (multiple
-		// dedicated GPUs) is out of scope of this sample.
-		int use_gpu = 0;
-		for (int i = 0; i < (int)gpu_count; i++)
-		{
-			VkPhysicalDeviceProperties properties;
-			vkGetPhysicalDeviceProperties(gpus[i], &properties);
-			if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-			{
-				use_gpu = i;
-				break;
-			}
-		}
-
-		g_PhysicalDevice = gpus[use_gpu];
-		free(gpus);
+		MessageBoxW(nullptr,
+			L"未找到可用于 Robot-UI 的 Vulkan 显卡设备。\n\n"
+			L"请到 AMD / Intel / NVIDIA 官网安装最新显卡驱动；双显卡笔记本请同时更新核显和独显驱动。\n"
+			L"远程桌面、虚拟机和 Windows 沙盒通常不支持 Vulkan，请在本地桌面运行。\n"
+			L"不需要安装 CUDA。",
+			L"Robot-UI — Vulkan 初始化失败", MB_OK | MB_ICONERROR);
+		check_vk_result(VK_ERROR_INCOMPATIBLE_DRIVER);
 	}
-
-	// Select graphics queue family
-	{
-		uint32_t count;
-		vkGetPhysicalDeviceQueueFamilyProperties(g_PhysicalDevice, &count, NULL);
-		VkQueueFamilyProperties* queues = (VkQueueFamilyProperties*)malloc(sizeof(VkQueueFamilyProperties) * count);
-		vkGetPhysicalDeviceQueueFamilyProperties(g_PhysicalDevice, &count, queues);
-		for (uint32_t i = 0; i < count; i++)
-			if (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)
-			{
-				g_QueueFamily = i;
-				break;
-			}
-		free(queues);
-		IM_ASSERT(g_QueueFamily != (uint32_t)-1);
-	}
-
-	// Create Logical Device (with 1 queue)
-	{
-		int device_extension_count = 1;
-		const char* device_extensions[] = { "VK_KHR_swapchain" };
-		const float queue_priority[] = { 1.0f };
-		VkDeviceQueueCreateInfo queue_info[1] = {};
-		queue_info[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-		queue_info[0].queueFamilyIndex = g_QueueFamily;
-		queue_info[0].queueCount = 1;
-		queue_info[0].pQueuePriorities = queue_priority;
-		VkDeviceCreateInfo create_info = {};
-		create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-		create_info.queueCreateInfoCount = sizeof(queue_info) / sizeof(queue_info[0]);
-		create_info.pQueueCreateInfos = queue_info;
-		create_info.enabledExtensionCount = device_extension_count;
-		create_info.ppEnabledExtensionNames = device_extensions;
-		err = vkCreateDevice(g_PhysicalDevice, &create_info, g_Allocator, &g_Device);
-		check_vk_result(err);
-		vkGetDeviceQueue(g_Device, g_QueueFamily, 0, &g_Queue);
-	}
-
 	// Create Descriptor Pool
 	{
 		VkDescriptorPoolSize pool_sizes[] =
@@ -1324,14 +1419,12 @@ namespace Walnut {
 
 		uint32_t extensions_count = 0;
 		const char** extensions = glfwGetRequiredInstanceExtensions(&extensions_count);
-		SetupVulkan(extensions, extensions_count);
+		VkSurfaceKHR surface = VK_NULL_HANDLE;
+		SetupVulkan(extensions, extensions_count, m_WindowHandle, &surface);
 
 		Splash_Update();
 
-		// Create Window Surface
-		VkSurfaceKHR surface;
-		VkResult err = glfwCreateWindowSurface(g_Instance, m_WindowHandle, g_Allocator, &surface);
-		check_vk_result(err);
+		VkResult err = VK_SUCCESS;
 
 		// Create Framebuffers
 		int w, h;
