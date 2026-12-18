@@ -25,6 +25,7 @@ namespace Walnut {
 	struct ApplicationSpecification
 	{
 		std::string Name = "Walnut App";
+		std::string Version;
 		uint32_t Width = 1600;
 		uint32_t Height = 900;
 
@@ -55,6 +56,12 @@ namespace Walnut {
 
 		void Run();
 		void SetMenubarCallback(const std::function<void()>& menubarCallback);
+
+	// 标题栏第二行图标区（导航/保存/撤销/重做），由应用注入绘制。
+	// 返回值：鼠标当前是否落在这些可交互图标上。宿主据此不把该区域算作
+	// 标题栏拖动区，否则 WM_NCHITTEST 会返回 HTCAPTION，鼠标事件被系统吞掉。
+	void SetTitlebarIconsCallback(const std::function<bool()>& cb);
+	void SetShutdownCallback(const std::function<void()>& cb) { m_ShutdownCallback = cb; }
 
 		template<typename T>
 		void PushLayer()
@@ -95,6 +102,25 @@ namespace Walnut {
 
 		static ImGui_ImplVulkanH_Window* GetMainWindowData();
 		static VkCommandBuffer GetActiveCommandBuffer();
+
+		// 启动画面：加载/扫描期间主动泵消息并更新状态文字
+		static void PumpSplash();
+		static void SetSplashStatus(const char* status);
+		static void SetSplashProgress(float progress, const char* status = nullptr);
+		// RGB 0xRRGGBB；让启动页跟随宿主主题
+		static void SetSplashTheme(unsigned bgTop, unsigned bgBottom,
+			unsigned accent, unsigned text, unsigned muted);
+		static bool HasSplash();
+
+		// 左侧固定栏占用的宽度：DockSpace 会整体右移该距离（0 = 旧行为）
+		static void  SetDockspaceLeftInset(float inset);
+		static float GetDockspaceLeftInset();
+
+
+		// 请求在下一帧开始时重建字体图集（插件换字体用）。
+		// path 为空表示沿用当前字体列表，仅重新上传。
+		void RequestFontReload(const char* path, float pixels);
+		static bool HasPendingFontReload();
 	private:
 		void Init();
 		void Shutdown();
@@ -115,6 +141,8 @@ namespace Walnut {
 
 		std::vector<std::shared_ptr<Layer>> m_LayerStack;
 		std::function<void()> m_MenubarCallback;
+	std::function<bool()> m_TitlebarIconsCallback;
+	std::function<void()> m_ShutdownCallback;
 
 		std::mutex m_EventQueueMutex;
 		std::queue<std::function<void()>> m_EventQueue;
